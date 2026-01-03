@@ -1,93 +1,100 @@
-
 import os
+import gradio as gr
+from dotenv import load_dotenv
 from langchain_groq import ChatGroq
 from langchain_community.embeddings import HuggingFaceEmbeddings
 from langchain_chroma import Chroma
-import gradio as gr
 
-# import the .env file
-from dotenv import load_dotenv
+# ---------------- CONFIG ----------------
 load_dotenv()
 
-# configuration
-DATA_PATH = r"data"
-CHROMA_PATH = r"chroma_db"
+CHROMA_PATH = "chroma_db"
+SIMILARITY_THRESHOLD = 0.35
+TOP_K = 5
 
-embeddings_model = HuggingFaceEmbeddings(
+# ---------------- EMBEDDINGS ----------------
+embeddings = HuggingFaceEmbeddings(
     model_name="sentence-transformers/all-MiniLM-L6-v2"
 )
 
-
-# initiate the model
-
-
-# initiate the model with API key from .env
+# ---------------- LLM ----------------
 llm = ChatGroq(
     model_name="llama-3.3-70b-versatile",
     temperature=0.5,
     api_key=os.getenv("GROQ_API_KEY")
 )
 
-
-
-
-# connect to the chromadb
+# ---------------- VECTOR DB ----------------
 vector_store = Chroma(
     collection_name="example_collection",
-    embedding_function=embeddings_model,
-    persist_directory=CHROMA_PATH, 
+    embedding_function=embeddings,
+    persist_directory=CHROMA_PATH,
 )
 
-# Set up the vectorstore to be the retriever
-num_results = 5
-retriever = vector_store.as_retriever(search_kwargs={'k': num_results})
-
-# call this function for every message added to the chatbot
-def stream_response(message, history):
-    #print(f"Input: {message}. History: {history}\n")
-
-    # retrieve the relevant chunks based on the question asked
-    docs = retriever.invoke(message)
-
-    # add all the chunks to 'knowledge'
+# ---------------- RAG ANSWER ----------------
+def rag_answer(message, history, docs_with_scores):
     knowledge = ""
+    for doc, _ in docs_with_scores:
+        knowledge += doc.page_content + "\n\n"
 
-    for doc in docs:
-        knowledge += doc.page_content+"\n\n"
+    prompt = f"""
+You are an assistant that answers strictly from the given context.
+If the answer is not present, say "I don't know".
 
+Question: {message}
 
-    # make the call to the LLM (including prompt)
-    if message is not None:
+Conversation history: {history}
 
-        partial_message = ""
+Context:
+{knowledge}
+"""
 
-        rag_prompt = f"""
-        You are an assistant which answers questions based on knowledge which is provided to you.
-        While answering, you don't use your internal knowledge, 
-        but solely the information in the "The knowledge" section.
-        You don't mention anything to the user about the povided knowledge.
+    partial = ""
+    for chunk in llm.stream(prompt):
+        partial += chunk.content
+        yield partial
 
-        The question: {message}
+# ---------------- GENERAL ANSWER ----------------
+def general_answer(message, history):
+    prompt = f"""
+You are a helpful AI assistant.
+Answer using your general knowledge.
 
-        Conversation history: {history}
+Question: {message}
+Conversation history: {history}
+"""
 
-        The knowledge: {knowledge}
+    partial = ""
+    for chunk in llm.stream(prompt):
+        partial += chunk.content
+        yield partial
 
-        """
+# ---------------- STREAM RESPONSE ----------------
+def stream_response(message, history):
+    if not message:
+        return
 
-        print(rag_prompt)
+    docs_with_scores = vector_store.similarity_search_with_score(
+        message, k=TOP_K
+    )
 
-        # stream the response to the Gradio App
-        for response in llm.stream(rag_prompt):
-            partial_message += response.content
-            yield partial_message
+    # 🔀 DECISION LOGIC
+    if not docs_with_scores or docs_with_scores[0][1] > SIMILARITY_THRESHOLD:
+        print("➡️ FALLBACK: GENERAL AI")
+        yield from general_answer(message, history)
+    else:
+        print("➡️ RAG MODE: DOCUMENT")
+        yield from rag_answer(message, history, docs_with_scores)
 
-# initiate the Gradio app
-chatbot = gr.ChatInterface(stream_response, textbox=gr.Textbox(placeholder="Send to the LLM...",
-    container=False,
-    autoscroll=True,
-    scale=7),
+# ---------------- UI ----------------
+chatbot = gr.ChatInterface(
+    stream_response,
+    textbox=gr.Textbox(
+        placeholder="Ask something...",
+        container=False,
+        autoscroll=True,
+        scale=7
+    ),
 )
 
-# launch the Gradio app
 chatbot.launch()
